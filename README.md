@@ -1,22 +1,27 @@
 # AI Fantasy Football Assistant
 
-A machine-learning assistant that projects NFL players' PPR fantasy points for an
-upcoming week and recommends which players on your roster to start or bench.
+A machine-learning assistant that projects fantasy points for every QB, RB, WR, TE,
+kicker and team defense in an upcoming NFL week and recommends which players on your
+roster to start or bench.
 
-The model is trained on weekly NFL player stats since 2018 (via
-[nflreadpy](https://github.com/nflverse/nflreadpy)), using recent form, career
-averages, usage (targets and carries), scoring volatility, and how many points each
-opponent's defense has allowed to the position. Injury reports and roster status are
-used to keep injured players out of the starting lineup.
+The models are trained on NFL data since 2018 (via
+[nflreadpy](https://github.com/nflverse/nflreadpy)): weekly stats, play-by-play
+(red-zone usage, expected points per touch, team and defensive efficiency), Vegas lines,
+snap counts, schedules and weather, rosters, and injury reports. There is a separately
+tuned model for each position, and about 70 inputs grouped into 12 factors (recent form,
+usage & role, matchup, game script, teammate injuries, and more). Scoring defaults to PPR
+and can be changed in `src/scoring.py`.
 
 What it does beyond a normal fantasy app's projections:
 
 - **Personalized recommendations**: builds the best lineup from your whole roster,
   explains the closest start/sit calls, and suggests free-agent pickups that would
   improve your lineup (or your chance of winning).
-- **Explainable projections**: every player gets plain-English reasons, e.g. *"Averaging
-  18.1 PPR points over the last 3 games... CLE has allowed the 10th-most PPR points to
-  TEs... the matchup adds 0.9 pts compared with an average defense."*
+- **Explainable projections**: every projection is broken into factor contributions that
+  add up exactly to the gap from a typical player at the position, e.g. *"Projected 25.9 pts
+  vs 10.0 for a typical RB: +7.7 Recent form (averaging 40.1 pts over the last 3 games),
+  +3.0 Game script (DET favored by 5.5, implied to score 29.0), +1.0 Matchup (ATL has given
+  up 10.6 pts/g to RBs lately)..."*
 - **Risk analysis**: a floor (10th percentile), ceiling (90th percentile), and a
   Steady / Moderate / Boom-bust label for each player, plus Safe and Upside lineup strategies.
 - **Opponent-specific strategy**: enter your opponent's roster and the assistant simulates
@@ -38,11 +43,12 @@ Then download the data and train the model. The data and model files aren't
 stored in git, so everyone needs to run these once after cloning:
 
 ```bash
-python src/load_data.py      # downloads stats to data/weekly.csv (~1 min)
-python src/train_model.py    # trains the model, saves models/model.joblib
+python src/load_data.py      # downloads all tables + play-by-play to data/ (~1 min)
+python src/train_model.py    # tunes, evaluates and saves models/model.joblib (~3 min)
 ```
 
-Re-run both each week to pick up the latest games.
+Re-run both each week to pick up the latest games (and `load_data.py` again after the
+Wednesday/Thursday injury reports). Run all commands from the project root.
 
 ## Running the app
 
@@ -60,15 +66,24 @@ running; press Ctrl+C in the terminal to stop it.
   "Explain a player" section.
 - **How it works**: a short description of the methods.
 - Use the sidebar to pick the season, week, strategy (Auto / Balanced / Safe / Upside),
-  and your league's lineup slots. Choosing a past week also shows the points each player
-  actually scored.
+  and your league's lineup slots (including K and DST). Choosing a past week also shows
+  the points each player actually scored.
+- The first load takes about 30 seconds while the features are built.
 
 ## Command-line tools
 
 ```bash
-# Projections for the next unplayed week (or pick one)
+# Projections for the next unplayed week (or a played week)
 python src/predict_week.py
 python src/predict_week.py --season 2026 --week 12 --position WR --top 30
+
+# Detailed factor breakdowns
+python src/explain.py --player "Gibbs"
+python src/explain.py --team DET
+python src/explain.py --pos WR --top 15
+
+# Extra evaluation: retrain without each factor group to see what it adds
+python src/train_model.py --ablate
 
 # Start/sit recommendations for a roster (one name per line, see example_roster.txt)
 python src/lineup.py --roster example_roster.txt
@@ -79,38 +94,51 @@ python src/lineup.py --players "Josh Allen, Bijan Robinson, Puka Nacua"
 
 | File | Purpose |
 |---|---|
-| `src/load_data.py` | Download weekly player stats |
-| `src/features.py` | Shared feature engineering used for training and prediction |
-| `src/train_model.py` | Train and evaluate the model (overall and per position) and save it |
-| `src/predict_week.py` | Project points for every player in a given week |
-| `src/injuries.py` | Player availability from injury reports and weekly roster status |
+| `src/load_data.py` | Download every nflverse table the project uses |
+| `src/pbp_utils.py` | Shrink play-by-play to the columns the features need |
+| `src/scoring.py` | League scoring rules (PPR / half / standard, K and DST) |
+| `src/features.py` | Build the feature table (one row per player or defense per game, plus the upcoming week) |
+| `src/modeling.py` | Per-position models, tuning grid, Shapley factor attribution |
+| `src/train_model.py` | Tune, evaluate and save the per-position models |
+| `src/explain.py` | Factor breakdowns (command line) and explanation helpers for the app |
+| `src/predict_week.py` | Project every player in a week; bridge between the models and the app |
+| `src/injuries.py` | Live availability from injury reports and weekly roster status (IR etc.) |
 | `src/lineup.py` | Match a roster and pick the best starting lineup |
-| `src/explain.py` | Plain-English explanations of projections and start/sit calls |
 | `src/strategy.py` | Simulations, win probability, risk-based lineups, and pickup suggestions |
 | `src/app.py` | Streamlit web interface |
 
 ## Model performance
 
-Tested on the 2025 season after training on 2018–2024. MAE is the average
-error in PPR points per player per game (lower is better). The baseline predicts
-each player's average over their last 3 games. "Range hit" is how often the actual
-score landed between the predicted floor and ceiling (the target is 80%).
+Trained on 2018–2024 (tuned on 2024), tested on 2025 and 2026 to date. MAE is the
+average error in PPR points per player per game (lower is better); "relevant players"
+excludes low-usage backups. The baseline predicts each player's average over their
+last 3 games. "Range hit" is how often the actual score landed between the predicted
+floor and ceiling (the target is 80%).
 
-| Position | Baseline MAE | Model MAE | Range hit |
-|---|---|---|---|
-| QB | 7.03 | 6.77 | 74.3% |
-| RB | 4.70 | 4.46 | 81.5% |
-| WR | 4.57 | 4.30 | 79.0% |
-| TE | 3.87 | 3.65 | 81.2% |
-| **All** | **4.72** | **4.47** | **79.6%** |
+| Position | Baseline MAE (relevant) | Model MAE (relevant) | Improvement | Range hit |
+|---|---|---|---|---|
+| QB | 7.27 | 6.48 | 10.9% | 71% |
+| RB | 6.27 | 5.66 | 9.8% | 79% |
+| WR | 5.77 | 5.22 | 9.5% | 81% |
+| TE | 5.27 | 4.66 | 11.5% | 75% |
+| K | 4.23 | 3.80 | 10.1% | 74% |
+| DST | 4.70 | 4.02 | 14.5% | 77% |
+| **All** | **5.65** | **5.05** | **10.5%** | **77%** |
+
+Start/sit accuracy: for two players at the same position whose real scores differed by
+3+ points, the model ranked the higher scorer first 71.6% of the time (baseline: 67.0%).
+`train_model.py` prints the full evaluation, including simulated rosters and the average
+effect of each factor.
 
 Limitations: players are simulated independently (a QB and their own receivers tend
-to have good or bad weeks together, which isn't modeled), scoring is PPR only, and
-QB ranges are a little too narrow.
+to have good or bad weeks together, which isn't modeled), and QB and kicker ranges are
+a little too narrow.
 
 ## Troubleshooting
 
 - **`command not found: streamlit`**: activate the virtual environment first (`source .venv/bin/activate`).
-- **"Missing data or model" in the app**: run `load_data.py` and `train_model.py` from the project root.
+- **"Missing or outdated data/model" in the app**: run `load_data.py` and `train_model.py` from the project root.
+- **`load_data.py` fails with "File out of specification"**: an nflverse download arrived
+  truncated; it retries automatically, so just run it again if it still fails.
 - **"Site can't be reached"**: the `streamlit run` command must be running in a terminal.
 - **Port 8501 already in use**: run `streamlit run src/app.py --server.port 8502`.

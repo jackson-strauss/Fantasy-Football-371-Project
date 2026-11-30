@@ -17,7 +17,7 @@ import pandas as pd
 from predict_week import predict_week
 
 # Standard lineup. FLEX can be filled by any of the listed positions.
-DEFAULT_SLOTS = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX"]
+DEFAULT_SLOTS = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "K", "DST"]
 FLEX_POSITIONS = {"RB", "WR", "TE"}
 
 

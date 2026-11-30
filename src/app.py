@@ -10,17 +10,21 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+import os
+
 from explain import compare, headline, player_reasons
-from features import load_weekly
+from features import FACTOR_GROUPS, POSITIONS, build_features
 from lineup import FLEX_POSITIONS, recommend_lineup
-from predict_week import predict_week
+from predict_week import default_week, predict_week, projectable_weeks
 from strategy import (STRATEGIES, Simulation, choose_lineup, close_calls, starter_ids,
                       suggest_pickups)
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_PATH = ROOT / "data" / "weekly.csv"
+os.chdir(ROOT)  # the feature pipeline reads data/ relative to the project root
+DATA_DIR = ROOT / "data"
+DATA_FILES = ["weekly", "schedules", "injuries", "team_stats", "snap_counts", "rosters",
+              "pbp_slim"]
 MODEL_PATH = ROOT / "models" / "model.joblib"
-POSITIONS = ["QB", "RB", "WR", "TE"]
 
 STRATEGY_HELP = {
     "Auto": "Maximize your chance of winning if you enter an opponent; otherwise Balanced.",
@@ -34,23 +38,30 @@ st.set_page_config(page_title="Fantasy Football Assistant", layout="wide")
 
 # ---------- Cached data loading ----------
 
-@st.cache_data(show_spinner=False)
-def load_history():
-    return load_weekly(DATA_PATH)
+@st.cache_resource(show_spinner="Building features from play-by-play, Vegas lines, snaps "
+                                "and injury reports (about a minute the first time)...")
+def get_panel():
+    return build_features(include_future=True, verbose=False)
 
 
 @st.cache_data(show_spinner=False)
 def load_model_info():
     bundle = joblib.load(MODEL_PATH)
-    return {"trained_through": bundle["trained_through_season"],
-            "test_mae": bundle["test_mae"],
-            "coverage": bundle.get("test_range_coverage"),
-            "has_ranges": "quantile_models" in bundle}
+    if "models" not in bundle:
+        return None
+    return {"trained_through": bundle["trained_through"],
+            "scoring": bundle["scoring"],
+            "test_start": bundle.get("test_start"),
+            "test_mae": bundle.get("test_mae"),
+            "baseline_mae": bundle.get("baseline_mae"),
+            "coverage": bundle.get("test_range_coverage")}
 
 
-@st.cache_data(show_spinner="Projecting players and checking injury reports...")
+@st.cache_data(show_spinner="Projecting players, explaining projections and checking "
+                            "injury reports...")
 def get_projections(season, week):
-    out, _, _ = predict_week(season, week, data_path=DATA_PATH, model_path=MODEL_PATH)
+    out, _, _ = predict_week(season, week, panel=get_panel(), model_path=MODEL_PATH,
+                             verbose=False)
     return out
 
 
@@ -61,12 +72,18 @@ def get_simulation(season, week):
 
 @st.cache_data(show_spinner=False)
 def player_options(season):
-    """Everyone who played this season or last, so bye-week players can still be picked."""
-    df = load_history()
-    recent = df[df["season"] >= season - 1].sort_values(["season", "week"])
-    last = recent.groupby("player_id").tail(1).sort_values("player_display_name")
-    labels = last["player_display_name"] + " (" + last["position"] + ", " + last["team"] + ")"
-    return dict(zip(last["player_id"], labels)), last.set_index("player_id")
+    """Everyone who played this season or last (plus every team defense), so bye-week
+    players can still be picked."""
+    panel = get_panel()
+    recent = panel[panel["season"] >= season - 1].sort_values(["season", "week"])
+    last = (recent.groupby("id").tail(1)
+            .rename(columns={"id": "player_id", "name": "player_display_name"})
+            .sort_values("player_display_name"))
+    labels = np.where(last["position"] == "DST", last["player_display_name"],
+                      last["player_display_name"] + " (" + last["position"] + ", "
+                      + last["team"] + ")")
+    return (dict(zip(last["player_id"], labels)),
+            last.set_index("player_id")[["player_display_name", "position", "team"]])
 
 
 # ---------- Formatting helpers ----------
@@ -118,29 +135,36 @@ def pct(x):
 
 # ---------- Setup checks ----------
 
-if not DATA_PATH.exists() or not MODEL_PATH.exists() or not load_model_info()["has_ranges"]:
+missing_files = [f for f in DATA_FILES if not (DATA_DIR / f"{f}.csv").exists()]
+if missing_files or not MODEL_PATH.exists() or load_model_info() is None:
     st.error(
-        "Missing or outdated data/model. From the project root run:\n\n"
+        "Missing or outdated data/model"
+        + (f" (missing data: {', '.join(missing_files)})" if missing_files else "")
+        + ". From the project root run:\n\n"
         "```\npython src/load_data.py\npython src/train_model.py\n```"
     )
     st.stop()
 
-history = load_history()
 model_info = load_model_info()
-
-latest_season = int(history["season"].max())
-played_weeks = history.loc[history["season"] == latest_season, "week"]
-default_week = min(int(played_weeks.max()) + 1, 18)
+panel = get_panel()
+weeks_available = projectable_weeks(panel)
+next_season, next_week = default_week(panel)
+scoring_label = {"ppr": "PPR", "half": "Half-PPR", "std": "Standard"}.get(
+    model_info["scoring"], model_info["scoring"])
 
 
 # ---------- Sidebar ----------
 
 with st.sidebar:
     st.header("Week")
-    seasons = sorted(history["season"].unique().tolist(), reverse=True)
-    season = st.selectbox("Season", seasons, index=0)
-    week = st.number_input("Week", min_value=1, max_value=18,
-                           value=default_week if season == latest_season else 1)
+    seasons = sorted({s for s, _ in weeks_available}, reverse=True)
+    season = st.selectbox("Season", seasons, index=seasons.index(next_season))
+    season_weeks = [w for s, w in weeks_available if s == season]
+    week = st.selectbox(
+        "Week", season_weeks,
+        index=season_weeks.index(next_week) if season == next_season else len(season_weeks) - 1,
+        format_func=lambda w: f"Week {w}" + (" (upcoming)" if (season, w) == (next_season, next_week)
+                                             else ""))
 
     st.header("Strategy")
     strategy = st.radio("Lineup strategy", list(STRATEGY_HELP), index=0,
@@ -153,18 +177,19 @@ with st.sidebar:
         "WR": st.number_input("WR", 0, 4, 2),
         "TE": st.number_input("TE", 0, 3, 1),
         "FLEX": st.number_input("FLEX (RB/WR/TE)", 0, 3, 1),
+        "K": st.number_input("K", 0, 2, 1),
+        "DST": st.number_input("DST", 0, 2, 1),
     }
     slots = [pos for pos, n in slot_counts.items() for _ in range(n)]
 
     st.divider()
-    coverage = model_info["coverage"]
-    st.caption(
-        f"Model trained on 2018-{model_info['trained_through']} seasons. On the "
-        f"{model_info['trained_through']} test season its projections were off by "
-        f"{model_info['test_mae']:.1f} PPR points per player on average"
-        + (f", and {coverage:.0%} of scores landed inside the floor-to-ceiling range."
-           if coverage else ".")
-    )
+    if model_info["test_mae"] is not None:
+        st.caption(
+            f"{scoring_label} scoring. On the {model_info['test_start']}+ test seasons, "
+            f"projections for fantasy-relevant players were off by "
+            f"{model_info['test_mae']:.1f} points on average (vs "
+            f"{model_info['baseline_mae']:.1f} for a 3-game average), and "
+            f"{model_info['coverage']:.0%} of scores landed inside the floor-to-ceiling range.")
     if st.button("Refresh injury reports"):
         get_projections.clear()
         get_simulation.clear()
@@ -179,7 +204,7 @@ has_actual = projections["actual"].notna().any()
 by_id = projections.set_index("player_id")
 
 st.title("Fantasy Football Assistant")
-st.caption(f"PPR projections for {season} week {week}")
+st.caption(f"{scoring_label} projections for {season} week {week}")
 
 lineup_tab, rankings_tab, how_tab = st.tabs(["My lineup", "Player rankings", "How it works"])
 
@@ -272,7 +297,8 @@ with lineup_tab:
                 for c in candidates:
                     swapped_in = c["starters"][c["starters"]["player_id"].isin(
                         c["ids"] - balanced["ids"])]["player_display_name"].tolist()
-                    comp.append({"Lineup": c["label"] + ("  ✓" if c is chosen else ""),
+                    names = " / ".join(dict.fromkeys(c["labels"]))
+                    comp.append({"Lineup": names + ("  ✓" if c is chosen else ""),
                                  "Projected": c["projected"],
                                  "Range": f"{c['p10']:.0f} to {c['p90']:.0f}",
                                  "Win %": c["win_prob"] * 100,
@@ -402,23 +428,37 @@ with rankings_tab:
 # ---------- How it works ----------
 
 with how_tab:
+    factor_list = "\n".join(f"- **{g}** ({len(fs)} inputs)" for g, fs in FACTOR_GROUPS.items())
+    test_line = (f"On the {model_info['test_start']}+ test seasons, projections for "
+                 f"fantasy-relevant players were off by {model_info['test_mae']:.2f} points on "
+                 f"average, compared with {model_info['baseline_mae']:.2f} for a last-3-games "
+                 f"average, and {pct(model_info['coverage'])} of actual scores landed between "
+                 "floor and ceiling (the target is 80%)."
+                 if model_info["test_mae"] is not None else "")
     st.markdown(f"""
-**Projections.** A gradient-boosted model trained on every QB, RB, WR and TE game since 2018
-predicts PPR points from recent form (last 3 games), career average, usage (targets and
-carries), scoring volatility (last 6 games) and how many points the opponent has allowed to
-the position over its last 5 games.
+**Projections.** A separate gradient-boosted model for each position (QB, RB, WR, TE, K and
+team defense), each tuned on a validation season, predicts {scoring_label} fantasy points from
+games since 2018. Its inputs are grouped into factors:
 
-**Range of outcomes.** Three more models predict each player's *floor* (10th percentile),
-*median* and *ceiling* (90th percentile). On the {model_info['trained_through']} test season,
-{pct(model_info['coverage'])} of actual scores landed between floor and ceiling (the target is 80%).
-The *Risk* label compares a player's range with players at the same position who have a similar projection.
+{factor_list}
 
-**Explanations.** Reasons come from the model's inputs. "The matchup adds X pts" is measured by
-re-running the model with a league-average defense in place of the real opponent; recent form
-is measured the same way, using the player's career average.
+These come from weekly stats, play-by-play (red-zone usage, expected points per touch,
+team and defensive efficiency), Vegas lines, snap counts, schedules and weather, and injury
+reports. {test_line}
 
-**Win probability.** Each player's week is simulated 10,000 times from their floor, median and
-ceiling. Your lineup's simulated totals are compared with your opponent's to estimate how often
+**Range of outcomes.** Two more models per position predict each player's *floor* (10th
+percentile) and *ceiling* (90th percentile). The *Risk* label compares a player's range with
+players at the same position who have a similar projection.
+
+**Explanations.** Each projection starts from a *typical* player at the position in an average
+situation, then switches each factor to the player's real values, averaged over many random
+orders (Shapley values over factor groups). The factor values add up exactly to
+the projection minus the typical baseline, so "+1.8 Game script" means the Vegas lines and team
+scoring environment lift this projection by 1.8 points.
+
+**Win probability.** Each player's week is simulated 10,000 times from their floor, projection
+and ceiling; players on the injury report score 0 in the share of weeks they're expected to
+miss. Your lineup's simulated totals are compared with your opponent's to estimate how often
 you'd win. In *Auto* mode the assistant tries lineups from safest to highest-upside and picks
 the one with the best chance of winning. Players are simulated independently, so the link
 between a QB and their own receivers isn't modeled.

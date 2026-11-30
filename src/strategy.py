@@ -1,9 +1,10 @@
 """Risk-aware lineup strategy: simulations, win probability, and pickups.
 
 Each player's outcome is simulated from the model's floor (10th percentile),
-median and ceiling (90th percentile) using a split normal distribution, which
-allows a longer upside tail than downside. Players are simulated
-independently (teammate correlation is ignored).
+projection and ceiling (90th percentile) using a split normal distribution,
+which allows a longer upside tail than downside. Players listed on the injury
+report score 0 in the share of weeks they're expected to miss (play_prob).
+Players are simulated independently (teammate correlation is ignored).
 
 All lineups share the same simulated weeks ("common random numbers"), so
 comparisons between lineups aren't affected by simulation noise.
@@ -15,7 +16,7 @@ from lineup import FLEX_POSITIONS, recommend_lineup
 
 Z90 = 1.2816  # z-score of the 90th percentile
 N_SIMS = 10_000
-MIN_SCORE = -3.0  # fantasy scores below this are essentially impossible
+MIN_SCORE = -6.0  # fantasy scores below this are essentially impossible (DSTs can go negative)
 
 # Named strategies -> the column the lineup builder maximizes
 STRATEGIES = {"Balanced": "projected", "Safe": "floor", "Upside": "ceiling"}
@@ -32,9 +33,14 @@ class Simulation:
         c = projections["median"].to_numpy(float)
         sd_low = np.maximum((c - projections["floor"].to_numpy(float)) / Z90, 0.5)
         sd_high = np.maximum((projections["ceiling"].to_numpy(float) - c) / Z90, 0.5)
-        z = np.random.default_rng(seed).standard_normal((n_sims, len(c)))
-        samples = c + np.where(z < 0, z * sd_low, z * sd_high)
-        self.samples = np.clip(samples, MIN_SCORE, None).astype(np.float32)
+        rng = np.random.default_rng(seed)
+        z = rng.standard_normal((n_sims, len(c)))
+        samples = np.clip(c + np.where(z < 0, z * sd_low, z * sd_high), MIN_SCORE, None)
+        # Injury-report players sometimes don't play: they score 0 in those weeks
+        if "play_prob" in projections:
+            play = projections["play_prob"].fillna(1).clip(0, 1).to_numpy(float)
+            samples = np.where(rng.random((n_sims, len(c))) < play, samples, 0.0)
+        self.samples = samples.astype(np.float32)
         self.col = {pid: i for i, pid in enumerate(projections["player_id"])}
         self.n_sims = n_sims
 
@@ -66,16 +72,20 @@ def candidate_lineups(roster, slots):
         r[col] = r["projected"] + lam * half_range
         specs.append(("Safer mix" if lam < 0 else "Higher-upside mix", col))
 
-    seen, out = set(), []
+    by_ids, out = {}, []
     for label, col in specs:
         starters, bench = recommend_lineup(r, slots, score=col)
         ids = frozenset(starter_ids(starters))
-        if ids in seen:
+        if ids in by_ids:
+            # Same lineup as an earlier strategy (e.g. Upside == Balanced this week):
+            # keep one candidate but remember every strategy that produced it
+            by_ids[ids]["labels"].append(label)
             continue
-        seen.add(ids)
         drop = [c for c in starters.columns if c.startswith("_lam")]
-        out.append({"label": label, "starters": starters.drop(columns=drop),
-                    "bench": bench.drop(columns=drop), "ids": ids})
+        cand = {"label": label, "labels": [label], "starters": starters.drop(columns=drop),
+                "bench": bench.drop(columns=drop), "ids": ids}
+        by_ids[ids] = cand
+        out.append(cand)
     return out
 
 
@@ -98,7 +108,7 @@ def choose_lineup(roster, slots, sim, strategy="Auto", opp_totals=None):
     """
     cands = [evaluate(c, sim, opp_totals) for c in candidate_lineups(roster, slots)]
     if strategy in STRATEGIES:
-        chosen = next(c for c in cands if c["label"] == strategy)
+        chosen = next(c for c in cands if strategy in c["labels"])
     elif opp_totals is not None:
         # Highest win probability; ties go to the highest projection
         chosen = max(cands, key=lambda c: (round(c["win_prob"], 3), c["projected"]))
@@ -159,7 +169,7 @@ def suggest_pickups(roster, pool, slots, sim, strategy="Auto", opp_totals=None,
     # Only players who beat the weakest starter they could replace can help
     starters = base["starters"].dropna(subset=["player_id"])
     weakest = {}
-    for pos in ["QB", "RB", "WR", "TE"]:
+    for pos in pool["position"].unique():
         eligible = starters[(starters["slot"] == pos)
                             | ((starters["slot"] == "FLEX") & (pos in FLEX_POSITIONS))]
         weakest[pos] = eligible[score].min() if not eligible.empty else -np.inf
