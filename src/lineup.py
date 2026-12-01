@@ -14,7 +14,6 @@ import re
 
 import pandas as pd
 
-from predict_week import predict_week
 
 # Standard lineup. FLEX can be filled by any of the listed positions.
 DEFAULT_SLOTS = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "K", "DST"]
@@ -127,6 +126,7 @@ def main():
     args = parser.parse_args()
 
     roster_names = read_roster(args)
+    from predict_week import predict_week   # heavy; only needed for the CLI
     projections, season, week = predict_week(args.season, args.week)
     roster, unmatched = match_roster(projections, roster_names)
     starters, bench = recommend_lineup(roster)

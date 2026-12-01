@@ -166,45 +166,57 @@ def margin_chart(margin, unit, theme, bin_width=5):
 # ---------------------------------------------------------------------------
 # Outlook: projections by week with a floor-to-ceiling band
 # ---------------------------------------------------------------------------
-def outlook_chart(df, title, unit, theme, y_domain, weeks):
-    """One player's weeks: shaded floor-to-ceiling band, projection line and points,
-    "BYE" where there is no game. Lines break across byes."""
+def outlook_chart(df, title, unit, theme, y_domain, weeks, subtitle=None):
+    """One player's weeks, labeled for reading at a glance: the player as the title, each
+    week's opponent under the week number, the projection printed on each point, a shaded
+    floor-to-ceiling band, and a BYE marker. Lines break across byes."""
     d = df.sort_values("week").copy()
     d["segment"] = d["is_bye"].astype(int).cumsum()          # a bye starts a new segment
     d["opp"] = [opp_label(o, h) for o, h in zip(d["opponent_team"], d["is_home"])]
+    # two-line axis label: "Wk 14" over "@ ATL" (or "BYE")
+    d["xlabel"] = [f"Wk {int(w)}|{o}" for w, o in zip(d["week"], d["opp"])]
+    d["proj_text"] = [f"{v:.1f}" if pd.notna(v) else "" for v in d["projected"]]
+    order = d["xlabel"].tolist()
     color = SERIES_1[theme]
-    x = alt.X("week:Q", title="NFL week",
-              scale=alt.Scale(domain=[min(weeks) - 0.3, max(weeks) + 0.3], nice=False),
-              axis=alt.Axis(values=list(weeks), format="d", grid=False))
+    x = alt.X("xlabel:O", sort=order, title="NFL week and opponent",
+              axis=alt.Axis(labelAngle=0, labelExpr="split(datum.label, '|')",
+                            labelLineHeight=14, labelPadding=6, ticks=False))
     y_scale = alt.Scale(domain=y_domain, nice=False)
     tooltip = [alt.Tooltip("week:Q", title="Week"), alt.Tooltip("opp:N", title="Opponent"),
                alt.Tooltip("matchup:N", title="Matchup difficulty"),
-               alt.Tooltip("floor:Q", title="Floor", format=".1f"),
+               alt.Tooltip("floor:Q", title="Floor (10th percentile)", format=".1f"),
                alt.Tooltip("projected:Q", title="Projection", format=".1f"),
-               alt.Tooltip("ceiling:Q", title="Ceiling", format=".1f")]
-    games = alt.Chart(d[~d["is_bye"]])
-    band = games.mark_area(opacity=0.22, color=color).encode(
-        x=x, y=alt.Y("floor:Q", title=unit, scale=y_scale, axis=alt.Axis(format="d", tickCount=5)),
-        y2="ceiling:Q", detail="segment:N")
-    line = games.mark_line(color=color, strokeWidth=2).encode(x=x, y="projected:Q",
-                                                              detail="segment:N")
-    pts = games.mark_point(filled=True, size=70, color=color, stroke=SURFACE[theme],
-                           strokeWidth=2).encode(x=x, y="projected:Q", tooltip=tooltip)
-    layers = [band, line, pts]
+               alt.Tooltip("ceiling:Q", title="Ceiling (90th percentile)", format=".1f")]
+    base = alt.Chart(d)
+    games = base.transform_filter("!datum.is_bye")
+    band = games.mark_area(opacity=0.18, color=color).encode(
+        x=x, y=alt.Y("floor:Q", title=unit, scale=y_scale,
+                     axis=alt.Axis(format="d", tickCount=5)),
+        y2="ceiling:Q", detail="segment:N", tooltip=tooltip)
+    line = games.mark_line(color=color, strokeWidth=2.5).encode(
+        x=x, y="projected:Q", detail="segment:N")
+    pts = games.mark_point(filled=True, size=90, color=color, stroke=SURFACE[theme],
+                           strokeWidth=2, opacity=1).encode(x=x, y="projected:Q", tooltip=tooltip)
+    values = games.mark_text(dy=-13, fontSize=12, fontWeight="bold", color=INK[theme]).encode(
+        x=x, y="projected:Q", text="proj_text:N")
+    layers = [band, line, pts, values]
     if d["actual"].notna().any():
-        layers.append(games.mark_point(shape="diamond", filled=True, size=60, color=INK[theme])
+        layers.append(games.transform_filter("isValid(datum.actual)")
+                      .mark_point(shape="diamond", filled=True, size=70, color=INK[theme])
                       .encode(x=x, y="actual:Q",
                               tooltip=[alt.Tooltip("week:Q", title="Week"),
                                        alt.Tooltip("actual:Q", title="Actual", format=".1f")]))
-    byes = d[d["is_bye"]]
-    if not byes.empty:
-        layers.append(alt.Chart(byes.assign(y=y_domain[0] + 0.06 * (y_domain[1] - y_domain[0]),
-                                            t="BYE"))
-                      .mark_text(fontWeight="bold", color=MUTED[theme])
-                      .encode(x=x, y=alt.Y("y:Q", scale=y_scale), text="t:N"))
+    if d["is_bye"].any():
+        mid = y_domain[0] + 0.5 * (y_domain[1] - y_domain[0])
+        byes = base.transform_filter("datum.is_bye").transform_calculate(y=str(mid), t="'BYE'")
+        layers.append(byes.mark_rule(color=MUTED[theme], strokeDash=[3, 3]).encode(x=x))
+        layers.append(byes.mark_text(fontWeight="bold", fontSize=12, color=MUTED[theme], dx=0,
+                                     dy=-8).encode(x=x, y=alt.Y("y:Q", scale=y_scale), text="t:N"))
     return (alt.layer(*layers)
-            .properties(title=alt.Title(title, anchor="start", fontSize=13), height=190,
-                        width="container"))
+            .properties(title=alt.Title(title, subtitle=subtitle or "", anchor="start",
+                                        fontSize=15, subtitleFontSize=12,
+                                        subtitleColor=MUTED[theme]),
+                        height=240, width="container"))
 
 
 # ---------------------------------------------------------------------------
@@ -329,3 +341,59 @@ def hit_rate_chart(range_by_pos, order, labels, theme, target=0.8):
             .properties(title=alt.Title("Floor-to-ceiling hit rate by position", anchor="start",
                                         fontSize=13),
                         height=alt.Step(30), width="container"))
+
+
+# ---------------------------------------------------------------------------
+# Trades
+# ---------------------------------------------------------------------------
+def ros_chart(df, unit, theme, span):
+    """Rest-of-season value per player: 10th-90th percentile bar with a tick at the
+    accuracy-weighted ROS value. df: player label, ros, ros_floor, ros_ceiling, status."""
+    order = df.sort_values("ros", ascending=False)["label"].tolist()
+    hi = float(np.ceil((df["ros_ceiling"].max() + 5) / 10) * 10)
+    x = alt.X("ros_floor:Q", title=f"Rest-of-season value, {span}: {_lower_first(unit)}, accuracy-weighted",
+              scale=alt.Scale(domain=[0, hi], nice=False), axis=alt.Axis(format="d"))
+    y = alt.Y("label:N", sort=order, title="Player · position · team",
+              axis=alt.Axis(labelLimit=170, ticks=False, domain=False))
+    tooltip = [alt.Tooltip("label:N", title="Player"),
+               alt.Tooltip("ros:Q", title="ROS value (estimate)", format=".1f"),
+               alt.Tooltip("ros_floor:Q", title="Low end (10th pct)", format=".1f"),
+               alt.Tooltip("ros_ceiling:Q", title="High end (90th pct)", format=".1f"),
+               alt.Tooltip("games:Q", title="Games counted"),
+               alt.Tooltip("status:N", title="Status")]
+    bars = alt.Chart(df).mark_bar(height=12, cornerRadius=4, color=SERIES_1[theme]).encode(
+        x=x, x2="ros_ceiling:Q", y=y,
+        opacity=alt.condition("datum.games > 0", alt.value(1.0), alt.value(0.35)), tooltip=tooltip)
+    tick = alt.Chart(df).mark_tick(thickness=3, size=22, color=INK[theme]).encode(
+        x=alt.X("ros:Q", scale=alt.Scale(domain=[0, hi], nice=False)), y=y, tooltip=tooltip)
+    return (alt.layer(bars, tick)
+            .properties(title=alt.Title("Rest-of-season value (estimate with 80% range)",
+                                        anchor="start", fontSize=13),
+                        height=alt.Step(26), width="container"))
+
+
+def trade_week_chart(weekly, unit, theme):
+    """Change in your best lineup's projected points each week from a trade."""
+    df = weekly.reset_index().rename(columns={"index": "week"})
+    df["direction"] = np.where(df["change"] >= 0, "Raises", "Lowers")
+    m = max(1.0, float(np.ceil(df["change"].abs().max() + 1)))
+    colors = DIVERGING[theme]
+    bars = alt.Chart(df).mark_bar(cornerRadius=3, size=26).encode(
+        x=alt.X("week:O", title="NFL week", axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("change:Q", title=f"Change in your lineup: {_lower_first(unit)} per week",
+                scale=alt.Scale(domain=[-m, m], nice=False),
+                axis=alt.Axis(labelExpr="datum.value > 0 ? '+' + format(datum.value, 'd') "
+                                        ": format(datum.value, 'd')")),
+        y2=alt.datum(0),
+        color=alt.Color("direction:N", scale=alt.Scale(domain=["Raises", "Lowers"],
+                                                       range=[colors["Raises"], colors["Lowers"]]),
+                        legend=alt.Legend(title="Your lineup", orient="top", direction="horizontal")),
+        tooltip=[alt.Tooltip("week:O", title="Week"),
+                 alt.Tooltip("before:Q", title="Lineup before (projected)", format=".1f"),
+                 alt.Tooltip("after:Q", title="Lineup after (projected)", format=".1f"),
+                 alt.Tooltip("change:Q", title="Change", format="+.1f")])
+    zero = alt.Chart(pd.DataFrame({"z": [0]})).mark_rule(color=INK[theme], strokeWidth=1.5).encode(y="z:Q")
+    return (alt.layer(bars, zero)
+            .properties(title=alt.Title("Week-by-week change (lineup re-optimized each week)",
+                                        anchor="start", fontSize=13),
+                        height=240, width="container"))

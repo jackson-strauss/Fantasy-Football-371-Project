@@ -1,6 +1,6 @@
-# AI Fantasy Football Assistant
+# Film Room
 
-A machine-learning assistant that projects fantasy points for every QB, RB, WR, TE,
+*Film Room* is an AI fantasy football assistant: a machine-learning assistant that projects fantasy points for every QB, RB, WR, TE,
 kicker and team defense in an upcoming NFL week and recommends which players on your
 roster to start or bench.
 
@@ -64,10 +64,41 @@ running; press Ctrl+C in the terminal to stop it.
   player, colored by risk, with the projection and median marked). Optionally add your
   opponent's roster (for win probability, strategy and a margin-of-victory chart) and your
   league's free agents (for pickup suggestions).
+- **League sync**: connect a Sleeper, ESPN or Yahoo league (see below); manual roster
+  entry stays on the My lineup tab.
 - **Outlook**: your players over the next 2-4 weeks: projections, byes, and matchup
   difficulty (Easy / Neutral / Tough from points each defense allows to the position), a
-  schedule rating for the span, charts with floor-to-ceiling bands, and the measured
+  schedule rating for the span, a labeled chart per player (projection printed on each week,
+  opponent under each week, floor-to-ceiling band, byes marked), and the measured
   accuracy for each week ahead.
+- **Trades** (all outputs are estimates with 80% ranges; nothing predicts whether another
+  manager would accept):
+  - *Rest-of-season value*: each player's projected points through a week you choose
+    (e.g. before your fantasy playoffs), counting 0 for byes and expected absences, with later
+    weeks weighted by their measured accuracy (weight = this week's average error ÷ that
+    week's, from the multi-week backtest; never rising with distance) and a 10th-90th
+    percentile range from simulated weeks.
+  - *Trade analyzer*: pick what you give and get. Both lineups are re-optimized every week
+    with and without the trade (byes, bench depth and empty slots count), showing points per
+    week, a weekly breakdown, slot-by-slot changes ("+2.9 pts/week at TE"), a verdict
+    (favors you above 60% of simulated seasons, favors them below 40%, roughly even in
+    between), and injury and roster-hole warnings. Elite players cost a **market premium**:
+    trade price = ROS value × (1 + position premium × how elite they are), with premiums of
+    50% for RB and WR, 30% TE, 20% QB and 5% K/DST, applied in full to the #1 player at the
+    position and falling steeply to nothing outside the top 24 (constants in `src/trades.py`).
+    The premium counts in verdicts, in which targets are realistic, and in package ranking. Without the other roster their side is a
+    rough estimate from the players' raw value.
+  - *Roster holes and trade finder*: your weakest slots versus realistic alternatives
+    (players within what your bench surplus could buy), targets ranked by what they'd add to
+    your lineup with their injury status, next-4-week schedule, teammate-injury role notes
+    and owner (flagged when it's this week's opponent), 1-for-1 and 2-for-1 packages, and
+    cautious buy-low / sell-high hints. Packages can use any of your players: your best bench
+    surplus plus the players worth more to other managers than to your lineup (e.g. a starter
+    you're deep behind; flagged). They rank by: both lineups improve, then a fair market
+    price (at least the target's trade price, premium included, overpaying by no more than
+    25%), then fit with the other team when their roster is known (you send positions they
+    need, i.e. starting slots below the league average, and take from positions they're
+    deep at), then balance. Only packages adding at least 0.5 pts/week to you are shown.
 - **Player rankings**: projections, floors, ceilings, and risk for every player, with an
   "Explain a player" section.
 - **How it works**: what the app does, where the data comes from, the 12 factors (definition,
@@ -91,7 +122,7 @@ running; press Ctrl+C in the terminal to stop it.
 
 ### Syncing your league
 
-Instead of typing in rosters, open **Sync your league** at the top of the My lineup tab,
+Instead of typing in rosters, open the **League sync** tab,
 connect, and choose which team is yours. The app fills in your roster, this week's
 opponent, your league's free agents (everyone not on a team) and your lineup slots
 (including superflex and WR/TE or RB/WR flex spots). Use **Refresh league** after trades
@@ -155,6 +186,8 @@ python src/lineup.py --players "Josh Allen, Bijan Robinson, Puka Nacua"
 | `src/lineup.py` | Match a roster and pick the best starting lineup (any flex slot types) |
 | `src/league_sync.py` | Load leagues from Sleeper, ESPN and Yahoo and map their players to model ids |
 | `src/strategy.py` | Simulations, win probability, risk-based lineups, and pickup suggestions |
+| `src/trades.py` | Rest-of-season value, trade analyzer, roster holes, trade finder (pure functions) |
+| `tests/test_trades.py` | Unit tests for `trades.py` on toy data |
 | `src/app.py` | Streamlit web interface |
 
 ## Model performance
@@ -203,6 +236,12 @@ returns per-player, per-week projections; `n_weeks=None` covers the rest of the 
 Limitations: players are simulated independently (a QB and their own receivers tend
 to have good or bad weeks together, which isn't modeled), and QB and kicker ranges are
 a little too narrow.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## Troubleshooting
 
