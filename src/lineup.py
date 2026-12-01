@@ -20,6 +20,22 @@ from predict_week import predict_week
 DEFAULT_SLOTS = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "K", "DST"]
 FLEX_POSITIONS = {"RB", "WR", "TE"}
 
+# Multi-position slots used by real leagues -> positions that may fill them.
+# Listed from most to least restrictive; they're filled in this order.
+FLEX_SLOTS = {
+    "REC_FLEX": {"WR", "TE"},
+    "WRRB_FLEX": {"RB", "WR"},
+    "FLEX": FLEX_POSITIONS,
+    "SUPER_FLEX": {"QB", "RB", "WR", "TE"},
+}
+SLOT_LABELS = {"REC_FLEX": "WR/TE", "WRRB_FLEX": "RB/WR", "FLEX": "FLEX",
+               "SUPER_FLEX": "SUPERFLEX"}
+
+
+def eligible_positions(slot):
+    """Positions allowed in a lineup slot."""
+    return FLEX_SLOTS.get(slot, {slot})
+
 
 def normalize(name):
     """Lowercase, drop suffixes, spaces and punctuation.
@@ -62,8 +78,9 @@ def recommend_lineup(roster, slots=DEFAULT_SLOTS, score="projected"):
     `score` is a column name: "projected" (default), "floor" for a safe lineup,
     "ceiling" for a high-upside one, or any custom column.
 
-    Fixed position slots are filled first, then FLEX takes the best remaining
-    RB/WR/TE. This greedy order is optimal for standard lineups.
+    Single-position slots are filled first, then multi-position slots from most
+    to least restrictive (WR/TE, RB/WR, FLEX, SUPERFLEX), each taking the best
+    remaining eligible player. This greedy order is optimal for standard lineups.
     Players marked unavailable (Out, Doubtful, IR, ...) are never started.
     Returns (starters DataFrame with a 'slot' column, bench DataFrame).
     """
@@ -72,27 +89,19 @@ def recommend_lineup(roster, slots=DEFAULT_SLOTS, score="projected"):
     used = set()
     starters = []
 
-    fixed = [s for s in slots if s != "FLEX"]
-    flex_count = len(slots) - len(fixed)
+    flex_order = list(FLEX_SLOTS)
+    ordered = ([s for s in slots if s not in FLEX_SLOTS]
+               + sorted((s for s in slots if s in FLEX_SLOTS), key=flex_order.index))
 
-    for slot in fixed:
-        options = eligible[(eligible["position"] == slot) & (~eligible["player_id"].isin(used))]
+    for slot in ordered:
+        options = eligible[eligible["position"].isin(eligible_positions(slot))
+                           & (~eligible["player_id"].isin(used))]
         if options.empty:
             starters.append({"slot": slot, "player_display_name": "(empty)"})
             continue
         pick = options.iloc[0]
         used.add(pick["player_id"])
         starters.append({"slot": slot, **pick.to_dict()})
-
-    for _ in range(flex_count):
-        options = eligible[eligible["position"].isin(FLEX_POSITIONS)
-                           & (~eligible["player_id"].isin(used))]
-        if options.empty:
-            starters.append({"slot": "FLEX", "player_display_name": "(empty)"})
-            continue
-        pick = options.iloc[0]
-        used.add(pick["player_id"])
-        starters.append({"slot": "FLEX", **pick.to_dict()})
 
     starters = pd.DataFrame(starters)
     bench = pool[~pool["player_id"].isin(used)]

@@ -5,6 +5,24 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 
 from features import FACTOR_GROUPS, FEATURES
 
+# One representative input per factor group. train_model.py measures how it relates to the
+# group's contribution ("higher X goes with a higher / lower projection") so the app can
+# report each factor's typical direction from data instead of asserting it.
+FACTOR_KEY_FEATURE = {
+    "Recent form": "fp_roll6",
+    "Usage & role": "snap_pct_roll3",
+    "Opportunity quality": "exp_fp_roll6",
+    "Matchup": "opp_allowed_avg",
+    "Game script": "team_implied",
+    "Team offense": "team_plays",
+    "Teammate injuries": "tm_loss_same_higher",
+    "Own injury status": "own_miss_prob",
+    "QB situation": "team_qb_form",
+    "Schedule & rest": "rest_days",
+    "Weather & venue": "is_home",
+    "Age & workload": "age",
+}
+
 # ---------------- evaluation filter (who counts as a real start/sit candidate) ----------------
 # Minimum average points over the last 3 games. K and DST have no minimum.
 MIN_AVG = {"QB": 10.0, "RB": 5.0, "WR": 5.0, "TE": 4.0}

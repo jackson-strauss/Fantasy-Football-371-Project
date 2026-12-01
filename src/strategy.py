@@ -12,7 +12,7 @@ comparisons between lineups aren't affected by simulation noise.
 import numpy as np
 import pandas as pd
 
-from lineup import FLEX_POSITIONS, recommend_lineup
+from lineup import eligible_positions, recommend_lineup
 
 Z90 = 1.2816  # z-score of the 90th percentile
 N_SIMS = 10_000
@@ -134,7 +134,7 @@ def close_calls(starters, bench, score="projected", n=3):
     for _, s in starters.iterrows():
         if pd.isna(s.get("player_id")):
             continue
-        ok = FLEX_POSITIONS if s["slot"] == "FLEX" else {s["slot"]}
+        ok = eligible_positions(s["slot"])
         options = alts[alts["position"].isin(ok)]
         if options.empty:
             continue
@@ -167,12 +167,16 @@ def suggest_pickups(roster, pool, slots, sim, strategy="Auto", opp_totals=None,
         return pd.DataFrame()
 
     # Only players who beat the weakest starter they could replace can help
-    starters = base["starters"].dropna(subset=["player_id"])
+    all_slots = base["starters"].reindex(columns=["slot", "player_id", score])
     weakest = {}
     for pos in pool["position"].unique():
-        eligible = starters[(starters["slot"] == pos)
-                            | ((starters["slot"] == "FLEX") & (pos in FLEX_POSITIONS))]
-        weakest[pos] = eligible[score].min() if not eligible.empty else -np.inf
+        slots_for_pos = all_slots[[pos in eligible_positions(s) for s in all_slots["slot"]]]
+        if slots_for_pos.empty:
+            weakest[pos] = np.inf        # no lineup slot can use this position
+        elif slots_for_pos["player_id"].isna().any():
+            weakest[pos] = -np.inf       # an empty slot: anyone helps
+        else:
+            weakest[pos] = slots_for_pos[score].min()
     pool = pool[pool[score] > pool["position"].map(weakest)]
     pool = pool.sort_values(score, ascending=False).groupby("position").head(per_position)
 
@@ -186,7 +190,7 @@ def suggest_pickups(roster, pool, slots, sim, strategy="Auto", opp_totals=None,
             continue
         replaced = base["starters"][base["starters"]["player_id"].isin(
             base["ids"] - chosen["ids"])]["player_display_name"].tolist()
-        rows.append(fa.to_dict() | {"gain": gain, "replaces": ", ".join(replaced) or "-"})
+        rows.append(fa.to_dict() | {"gain": gain, "replaces": ", ".join(replaced) or "(empty slot)"})
     if not rows:
         return pd.DataFrame()
     return pd.DataFrame(rows).sort_values("gain", ascending=False).head(n)

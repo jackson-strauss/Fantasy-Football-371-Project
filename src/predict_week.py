@@ -24,6 +24,7 @@ import pandas as pd
 from explain import project
 from features import POSITIONS, build_features
 from injuries import add_availability
+from outlook import LAST_REG_WEEK, horizon_rows, matchup_table, predict_rows, widen
 
 # Roughly how many players per position are startable in a 12-team league;
 # risk labels are calibrated against this group
@@ -46,7 +47,7 @@ def projectable_weeks(panel):
 
 def default_week(panel):
     """The next unplayed week with most of its games still to play."""
-    fut = panel[panel["is_future"]]
+    fut = panel[panel["is_future"] & ~panel["is_bye"]]
     if fut.empty:
         last = panel.sort_values(["season", "week"]).iloc[-1]
         return int(last["season"]), int(last["week"])
@@ -83,19 +84,27 @@ def predict_week(season=None, week=None, panel=None, model_path="models/model.jo
     if season is None or week is None:
         season, week = default_week(panel)
 
-    rows = panel[(panel["season"] == season) & (panel["week"] == week)]
+    rows = panel[(panel["season"] == season) & (panel["week"] == week) & ~panel["is_bye"]]
     if rows.empty:
         raise SystemExit(f"No data for {season} week {week}. Only played weeks and the next "
                          "unplayed week can be projected.")
 
-    out = project(bundle, rows, n_perm)
+    out = project(bundle, rows, n_perm)          # includes the median (50th percentile)
     out = out.rename(columns={"name": "player_display_name", "id": "player_id",
                               "proj": "projected"})
-    out["median"] = out["projected"]            # center of the simulated outcome distribution
     out["actual"] = out["fp"].where(~out["is_future"])
     out["neutral_opp_allowed"] = out["position"].map(
         {p: bundle["neutral"][p].get("opp_allowed_avg", np.nan) for p in bundle["neutral"]})
     out = add_risk_labels(out)
+
+    # Opponent rank vs the position among the defenses playing this week (1 = most allowed)
+    opp = out.drop_duplicates(["position", "opponent_team"])[
+        ["position", "opponent_team", "opp_allowed_avg"]].dropna()
+    opp["opp_rank"] = opp.groupby("position")["opp_allowed_avg"].rank(ascending=False, method="min")
+    opp["opp_count"] = opp.groupby("position")["opponent_team"].transform("count")
+    out = out.drop(columns=["opp_rank", "opp_count"], errors="ignore").merge(
+        opp[["position", "opponent_team", "opp_rank", "opp_count"]],
+        on=["position", "opponent_team"], how="left")
     for col in ["projected", "median", "floor", "ceiling", "typical", "proj_adj"]:
         out[col] = out[col].round(1)
 
@@ -109,6 +118,75 @@ def predict_week(season=None, week=None, panel=None, model_path="models/model.jo
         print(f"Note: the model was trained on data through {bundle['trained_through']}, "
               f"so projections for this week are not a fair test.")
     return out, season, week
+
+
+OUTLOOK_COLS = ["player_id", "player_display_name", "position", "team", "season", "week",
+                "horizon", "opponent_team", "is_home", "is_bye", "projected", "median", "floor",
+                "ceiling", "floor_model", "ceiling_model", "matchup", "ease", "opp_rank",
+                "opp_count", "actual"]
+
+
+def predict_weeks(season=None, start_week=None, n_weeks=4, panel=None, tables=None,
+                  model_path="models/model.joblib", player_ids=None):
+    """Per-player, per-week projections for weeks start_week .. start_week + n_weeks - 1.
+
+    n_weeks=None covers every remaining regular-season week (for the trade analyzer).
+    All target weeks are built from one feature table in a single pass: player history
+    is frozen as of start_week and each week adds its schedule context (see
+    outlook.horizon_rows). Ranges for later weeks are widened by the factors measured
+    in train_model.py's horizon backtest; past the longest measured horizon the last
+    measured factor is used. Bye weeks have is_bye=True and no projection.
+
+    Returns (DataFrame with OUTLOOK_COLS, season, start_week).
+    """
+    bundle = load_bundle(model_path)
+    if panel is None or tables is None:
+        panel, tables = build_features(include_future=True, verbose=False, return_tables=True)
+    if season is None or start_week is None:
+        season, start_week = default_week(panel)
+
+    snap = panel[(panel["season"] == season) & (panel["week"] == start_week)]
+    if player_ids is not None:
+        snap = snap[snap["id"].isin(set(player_ids))]
+    if snap.empty:
+        raise SystemExit(f"No players to project from {season} week {start_week}.")
+    snap = snap.drop_duplicates("id", keep="last")
+
+    tg = tables["team_games"]
+    last_week = int(min(tg.loc[tg["season"] == season, "week"].max(), LAST_REG_WEEK))
+    end = last_week if n_weeks is None else min(start_week + n_weeks - 1, last_week)
+
+    pieces = []
+    for target in range(start_week, end + 1):
+        rows = horizon_rows(snap, tables, (season, start_week), target)
+        rows["horizon"] = target - start_week + 1
+        pieces.append(rows)
+    rows = pd.concat(pieces, ignore_index=True)
+
+    games = rows[~rows["is_bye"]]
+    rows = rows.join(predict_rows(bundle, games)[["projected", "floor", "median", "ceiling"]])
+
+    scales = {int(h): s for h, s in bundle.get("horizon_backtest", {}).get("scales", {}).items()}
+    longest = max(scales) if scales else 1
+    rows = widen(rows, {h: scales.get(min(h, longest), 1.0) for h in rows["horizon"].unique()})
+
+    # Matchup difficulty from points each defense allowed to the position (as of start_week)
+    mt = matchup_table(tables["opp_allowed"], season, start_week)
+    idx = pd.MultiIndex.from_arrays([rows["opponent_team"], rows["position"]])
+    looked = mt.reindex(idx)
+    rows["matchup"] = looked["matchup"].to_numpy()
+    rows["ease"] = looked["ease"].to_numpy()
+    rows["opp_rank"] = looked["rank"].to_numpy()
+    rows["opp_count"] = looked["n"].to_numpy()
+
+    played = panel.loc[(panel["season"] == season) & ~panel["is_future"], ["id", "week", "fp"]]
+    rows = rows.merge(played.rename(columns={"fp": "actual"}).drop_duplicates(["id", "week"]),
+                      on=["id", "week"], how="left")
+    out = rows.rename(columns={"id": "player_id", "name": "player_display_name"})
+    out = out.reindex(columns=OUTLOOK_COLS)
+    for c in ["projected", "median", "floor", "ceiling", "floor_model", "ceiling_model"]:
+        out[c] = out[c].astype(float).round(1)
+    return out.sort_values(["player_display_name", "week"]).reset_index(drop=True), season, start_week
 
 
 def main():

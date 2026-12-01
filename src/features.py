@@ -14,12 +14,14 @@ import numpy as np
 import pandas as pd
 
 import scoring
+from display import TEAM_ALIASES
 from scoring import num
 
 DATA = Path("data")
 
 # Old franchise abbreviations -> current ones, so every table joins cleanly
-TEAM_FIX = {"OAK": "LV", "SD": "LAC", "STL": "LA", "LAR": "LA"}
+# (one shared mapping, defined in display.py)
+TEAM_FIX = TEAM_ALIASES
 
 
 def fix_teams(df, cols):
@@ -308,7 +310,7 @@ def next_unplayed_weeks(sched):
     return weeks
 
 
-def build_features(include_future=True, verbose=True):
+def build_features(include_future=True, verbose=True, return_tables=False):
     log = print if verbose else (lambda *a, **k: None)
     log("Building features (takes a minute)...")
     rules = scoring.get_rules()
@@ -394,13 +396,25 @@ def build_features(include_future=True, verbose=True):
             fut = last.loc[recent, ["id", "name", "team", "position"]].copy()
             fut["season"], fut["week"] = ns, nw
             todo = tg[(tg["season"] == ns) & (tg["week"] == nw) & tg["pts_for"].isna()]
-            fut = fut.merge(todo[["season", "week", "team", "opp"]], on=["season", "week", "team"], how="inner")
-            pieces.append(fut.rename(columns={"opp": "opponent_team"}))
-            log(f"  projecting {ns} week {nw}: {fut['id'].nunique()} players/defenses with an unplayed game")
+            playing = fut.merge(todo[["season", "week", "team", "opp"]],
+                                on=["season", "week", "team"], how="inner")
+            playing["is_bye"] = False
+            pieces.append(playing.rename(columns={"opp": "opponent_team"}))
+            log(f"  projecting {ns} week {nw}: {playing['id'].nunique()} players/defenses with an unplayed game")
+            # Players whose team has no game at all this week (bye) get a row too, with no
+            # opponent. It is never projected; it holds their features as of this week so
+            # later weeks can be projected for them (see outlook.py).
+            has_game = set(tg.loc[(tg["season"] == ns) & (tg["week"] == nw), "team"])
+            bye = fut[~fut["team"].isin(has_game)].copy()
+            bye["opponent_team"] = np.nan
+            bye["is_bye"] = True
+            pieces.append(bye)
         fut = pd.concat(pieces, ignore_index=True)
         fut["fp"] = np.nan
         fut["is_future"] = True
         panel = pd.concat([panel, fut], ignore_index=True)
+    panel["is_bye"] = panel["is_bye"].astype("boolean").fillna(False).astype(bool) \
+        if "is_bye" in panel.columns else False
 
     for c in USAGE_RAW + ["receptions", "carries", "target_share", "carry_share"]:
         if c not in panel.columns:
@@ -480,4 +494,9 @@ def build_features(include_future=True, verbose=True):
     panel = panel.dropna(subset=["fp_roll3"]).reset_index(drop=True)
     log(f"  final table: {len(panel)} rows ({int(panel['is_future'].sum())} for the upcoming week), "
         f"{len(FEATURES)} features")
+    if return_tables:
+        # Team-level tables for multi-week projections (outlook.py): one row per team per
+        # scheduled game (rolling stats use only earlier games), and points allowed to
+        # each position per game.
+        return panel, {"team_games": tg, "opp_allowed": opp}
     return panel
