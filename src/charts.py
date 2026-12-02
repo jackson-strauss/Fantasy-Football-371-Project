@@ -215,8 +215,10 @@ def outlook_chart(df, title, unit, theme, y_domain, weeks, subtitle=None):
     return (alt.layer(*layers)
             .properties(title=alt.Title(title, subtitle=subtitle or "", anchor="start",
                                         fontSize=15, subtitleFontSize=12,
-                                        subtitleColor=MUTED[theme]),
-                        height=240, width="container"))
+                                        subtitleColor=MUTED[theme], offset=8),
+                        height=240, width="container",
+                        # room above the title: Streamlit's chart frame clips the top edge
+                        padding={"top": 14, "left": 5, "right": 5, "bottom": 5}))
 
 
 # ---------------------------------------------------------------------------
