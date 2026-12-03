@@ -2,5 +2,6 @@
 data/
 __pycache__/
 *.pyc
-models/
+models/*
+!models/model.joblib
 outputs/
