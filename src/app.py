@@ -524,7 +524,27 @@ def league_panel(season, week, player_info):
 
 # ---------- Setup checks ----------
 
+def download_data():
+    """Fetch the nflverse tables by running load_data.py (used on first start of a fresh deployment)."""
+    import subprocess
+    import sys
+    result = subprocess.run([sys.executable, str(ROOT / "src" / "load_data.py")],
+                            cwd=ROOT, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[-1500:] or result.stdout[-1500:])
+
+
 missing_files = [f for f in DATA_FILES if not (DATA_DIR / f"{f}.csv").exists()]
+if missing_files:
+    # Streamlit Cloud only has the files in the repo, so data/ is empty on first start
+    with st.spinner("First start: downloading NFL data (about 2 minutes)..."):
+        try:
+            download_data()
+        except Exception as exc:  # noqa: BLE001 - show the reason instead of a stack trace
+            st.error(f"Could not download the NFL data automatically:\n\n```\n{exc}\n```")
+            st.stop()
+    st.cache_data.clear()
+    missing_files = [f for f in DATA_FILES if not (DATA_DIR / f"{f}.csv").exists()]
 if missing_files or not MODEL_PATH.exists() or load_model_info() is None:
     st.error(
         "Missing or outdated data/model"
