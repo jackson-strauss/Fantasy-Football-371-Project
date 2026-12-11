@@ -524,16 +524,28 @@ def league_panel(season, week, player_info):
 
 # ---------- Setup checks ----------
 
+def log(msg):
+    """Write a progress line (with this process's peak memory) to the server log."""
+    import resource
+    import sys
+    mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    print(f"[film-room] {msg} (peak memory {mb:.0f} MB)", file=sys.stderr, flush=True)
+
+
 def download_data():
     """Fetch the nflverse tables by running load_data.py (used on first start of a fresh deployment)."""
     import subprocess
     import sys
-    result = subprocess.run([sys.executable, str(ROOT / "src" / "load_data.py")],
-                            cwd=ROOT, capture_output=True, text=True)
+    log("data files missing, starting download")
+    # Output is not captured, so the download's progress shows up in the server log
+    result = subprocess.run([sys.executable, "-u", str(ROOT / "src" / "load_data.py")], cwd=ROOT)
     if result.returncode != 0:
-        raise RuntimeError(result.stderr[-1500:] or result.stdout[-1500:])
+        raise RuntimeError(f"load_data.py exited with code {result.returncode} "
+                           "(see the app log for the reason)")
+    log("download finished")
 
 
+log("app script started")
 missing_files = [f for f in DATA_FILES if not (DATA_DIR / f"{f}.csv").exists()]
 if missing_files:
     # Streamlit Cloud only has the files in the repo, so data/ is empty on first start
@@ -554,8 +566,10 @@ if missing_files or not MODEL_PATH.exists() or load_model_info() is None:
     )
     st.stop()
 
+log("data and model present, building features")
 model_info = load_model_info()
 panel = get_panel()
+log("features built")
 weeks_available = projectable_weeks(panel)
 next_season, next_week = default_week(panel)
 scoring_label = {"ppr": "PPR", "half": "Half-PPR", "std": "Standard"}.get(
